@@ -1,0 +1,139 @@
+name: Build LMMS installer
+
+# Runs only when you press "Run workflow" on the Actions tab.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installer:
+    name: Windows installer
+    # Same method LMMS uses for its Windows downloads: cross-compiling with MinGW on Linux
+    runs-on: ubuntu-24.04
+    env:
+      # The exact LMMS version the patch was made against
+      LMMS_COMMIT: 1fe6e87832bfc8fd207c6442345515dd048bb7ca
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+      CCACHE_MAXSIZE: 2G
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-cache,readwrite
+    steps:
+      - name: Get the patch from this repository
+        uses: actions/checkout@v7
+        with:
+          path: recipe
+
+      - name: Check the patch was uploaded
+        run: |
+          count=$(find recipe -maxdepth 1 -name '*.patch' | wc -l)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Found $count .patch files at the top level of this repository. Upload exactly one, then run again."
+            exit 1
+          fi
+
+      - name: Get LMMS
+        uses: actions/checkout@v7
+        with:
+          repository: lmms/lmms
+          ref: ${{ env.LMMS_COMMIT }}
+          path: lmms
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Apply the patch
+        working-directory: lmms
+        run: |
+          git apply --index "$GITHUB_WORKSPACE"/recipe/*.patch
+          git submodule update --init --recursive -- \
+            src/3rdparty/vst3/pluginterfaces src/3rdparty/vst3/public.sdk
+
+      - name: Reuse work from earlier runs
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            vcpkg-cache
+            ccache
+          key: lmms-mingw-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: lmms-mingw-
+
+      - name: Install build tools
+        working-directory: lmms
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          {
+            sudo .github/workflows/setup-mingw-packages.sh
+            sudo apt-get install -y --no-install-recommends \
+              $(xargs < .github/workflows/deps-ubuntu-24.04-mingw.txt)
+          } 2>&1 | tee "$GITHUB_WORKSPACE/logs/1-tools.log"
+
+      - name: Configure
+        working-directory: lmms
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/vcpkg-cache"
+          export VCPKG_ROOT="$VCPKG_INSTALLATION_ROOT"
+          echo "VCPKG_ROOT=$VCPKG_ROOT" >> "$GITHUB_ENV"
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE=./cmake/toolchains/x64-mingw-vcpkg.cmake \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DTARGET_UARCH=official \
+            -DUSE_COMPILE_CACHE=ON \
+            -DUSE_WERROR=OFF \
+            2>&1 | tee "$GITHUB_WORKSPACE/logs/2-configure.log"
+          if ! grep -q '#define LMMS_HAVE_VST3' build/lmmsconfig.h; then
+            echo "CMake Error: VST3 support was not switched on" | tee -a "$GITHUB_WORKSPACE/logs/2-configure.log"
+            exit 1
+          fi
+
+      - name: Build
+        working-directory: lmms
+        run: |
+          set -o pipefail
+          # --keep-going reports as many errors as possible in a single run
+          cmake --build build --parallel "$(nproc)" -- --keep-going 2>&1 | tee "$GITHUB_WORKSPACE/logs/3-build.log"
+
+      - name: Make the installer
+        working-directory: lmms
+        run: |
+          set -o pipefail
+          cmake --build build --target package 2>&1 | tee "$GITHUB_WORKSPACE/logs/4-package.log"
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: lmms/build/lmms-*.exe
+          if-no-files-found: error
+
+      # Saved even after a failure, so the next try is quicker
+      - name: Save work for next time
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            vcpkg-cache
+            ccache
+          key: lmms-mingw-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Collect errors to copy
+        if: failure()
+        run: |
+          {
+            echo '### The build failed'
+            echo 'Copy everything in the box below and paste it to Claude.'
+            echo '```'
+            for log in logs/*.log; do
+              [ -f "$log" ] || continue
+              echo "== $log"
+              grep -n -m 40 -E 'error:|Error [0-9]|CMake Error|undefined reference|^E: |fatal:' "$log" | cut -c1-400 || true
+            done
+            last=$(ls logs/*.log 2>/dev/null | tail -n 1)
+            if [ -n "$last" ]; then
+              echo "== last lines of $last"
+              tail -n 40 "$last" | cut -c1-400
+            else
+              echo "No log yet. Open the step with the red cross and copy its last lines instead."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
